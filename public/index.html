@@ -204,6 +204,7 @@ tbody tr.fail:hover td { background: var(--bad-hover); }
 .pv .lab b { color: var(--fg); font-weight: 600; }
 .media { position: relative; aspect-ratio: 1200 / 630; background: var(--bg2); overflow: hidden; }
 .media video, .media img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.media video { object-fit: contain; }
 .media .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--faint); }
 /* X: the large card is the image with the title in a dark strip at its bottom-left and
    "From domain" under it; the small card (no og:image, or twitter:card missing or "summary")
@@ -308,7 +309,20 @@ details > summary { cursor: pointer; color: var(--muted); font-size: 12px; font-
 .tabs a { padding: 8px 10px 6px; font-size: 13px; color: var(--muted); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
 .tabs a:hover { color: var(--fg); }
 .tabs a[aria-current="page"] { color: var(--fg); font-weight: 600; border-bottom-color: var(--accent); }
-@media (max-width: 520px) { .tabs-in { gap: 0; padding: 0 8px; } .tabs a { padding: 8px 7px 6px; } }
+@media (max-width: 720px), (max-height: 620px) { .bar { position: static; } }
+@media (max-width: 520px) {
+  .tabs-in { gap: 0; padding: 0 6px; }
+  .tabs a { flex: 1 0 auto; text-align: center; padding: 8px 4px 6px; }
+}
+@media (pointer: coarse) {
+  a, button, input { min-height: 44px; min-width: 44px; }
+  a { display: inline-flex; align-items: center; justify-content: center; max-width: 100%; vertical-align: middle; }
+  .bar-in { padding-block: 4px; row-gap: 2px; }
+  .bar .specs { white-space: normal; }
+  .examples { flex-wrap: nowrap; overflow-x: auto; padding-block: 6px; }
+  .examples .pill { flex: none; }
+  .plat td.src, .plat th:last-child { width: 60px; }
+}
 [hidden] { display: none !important; }
 </style>
 <script>
@@ -465,13 +479,14 @@ function freshen(build, url) {
 // Safari only autoplays a video that is muted before it gets a source: set the
 // attributes and defaultMuted first, attach the src last, then call play()
 // (a rejected play() just leaves the poster and the controls).
-function autoVideo(src, posterUrl, controls, onBlocked) {
+function previewVideo(src, posterUrl, onBlocked, manual = false) {
   const v = document.createElement("video");
-  for (const a of ["muted", "autoplay", "loop", "playsinline"]) v.setAttribute(a, "");
-  if (controls) v.setAttribute("controls", "");
+  for (const a of ["muted", "loop", "playsinline"]) v.setAttribute(a, "");
+  if (!manual) v.autoplay = true;
   v.muted = true; v.defaultMuted = true; v.playsInline = true;
   if (posterUrl) v.poster = posterUrl;
   v.src = src;
+  if (manual) return v;
   // play() is tried twice (now and at loadedmetadata). Report "blocked" only if
   // a refusal leaves the video paused: an early refusal followed by playback
   // is not a blocked autoplay.
@@ -507,7 +522,7 @@ function media(box, card, playVideo, videoSrc) {
     v.src = videoSrc || card.video;
     button();
   } else {
-    v = autoVideo(videoSrc || card.video, card.image, false, button);
+    v = previewVideo(videoSrc || card.video, card.image, button);
     v.addEventListener("playing", () => box.querySelector(".playbtn")?.remove());
   }
   v.addEventListener("error", () => { v.replaceWith(poster(card)); box.querySelector(".playbtn")?.remove(); }, { once: true });
@@ -637,21 +652,26 @@ function drawVerdict() {
   $("verdict").hidden = false;
 }
 
-function drawHero() {
+function drawHero(trigger) {
   const v = current.video || {}, p = current.poster || {}, c = current.card;
   const kb = (b) => b ? `${Math.round(b / 1024).toLocaleString()} KB` : "";
   const vb = $("hero-v-box"); vb.replaceChildren();
   if (c.video) {
-    // No native controls: on a phone they cover the card. Tap toggles play;
-    // a refused autoplay gets the iMessage-style play button.
-    const vid = autoVideo(c.video, c.image, false, () => {
-      if (!$("hero-blocked")) $("hero-v-res").append(el("span", { id: "hero-blocked", className: "note", textContent: " · this browser refused autoplay; tap play" }));
+    // The built-in demo zooms past its title. Start on the full poster
+    // on narrow or short screens. Submitted links still test autoplay.
+    const showPlay = () => {
       if (!vb.querySelector(".playbtn")) {
         const b = el("button", { type: "button", className: "playbtn", ariaLabel: "Play video" });
-        b.onclick = (e) => { e.stopPropagation(); vid.play().catch(() => {}); };
+        b.onclick = () => vid.play().catch(() => {});
         vb.append(b);
       }
-    });
+    };
+    const manual = trigger === "default" && matchMedia("(max-width: 800px), (max-height: 620px)").matches;
+    const vid = previewVideo(c.video, c.image, () => {
+      if (!$("hero-blocked")) $("hero-v-res").append(el("span", { id: "hero-blocked", className: "note", textContent: " · this browser refused autoplay; tap play" }));
+      showPlay();
+    }, manual);
+    if (manual) showPlay();
     vid.addEventListener("playing", () => { $("hero-blocked")?.remove(); vb.querySelector(".playbtn")?.remove(); });
     vid.addEventListener("click", () => { vid.paused ? vid.play().catch(() => {}) : vid.pause(); });
     vid.addEventListener("error", () => vb.replaceChildren(el("div", { className: "empty", textContent: "This browser could not play the file" })), { once: true });
@@ -742,7 +762,7 @@ async function run(url, trigger) {
     current = d; browser = {};
     d.card.alt = (d.tags.find(([k]) => k === "og:image:alt") || [])[1] || "";
     $("checks-block").hidden = false; $("pv-block").hidden = false;
-    drawHero(); drawVerdict(); drawChecks(); drawPlatforms();
+    drawHero(trigger); drawVerdict(); drawChecks(); drawPlatforms();
     const c = d.card;
     $("i-t").textContent = c.title || ""; $("i-d").textContent = c.domain || "";
     const ico = $("i-ico"); $("i-card").classList.remove("hasico"); ico.removeAttribute("src");

@@ -34,7 +34,15 @@ input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid 
 .tabs a { padding: 8px 10px 6px; font-size: 13px; color: var(--muted); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
 .tabs a:hover { color: var(--fg); }
 .tabs a[aria-current="page"] { color: var(--fg); font-weight: 600; border-bottom-color: var(--accent); }
-@media (max-width: 520px) { .tabs-in { gap: 0; padding: 0 8px; } .tabs a { padding: 8px 7px 6px; } }
+@media (max-width: 720px), (max-height: 620px) { .bar { position: static; } }
+@media (max-width: 520px) {
+  .tabs-in { gap: 0; padding: 0 6px; }
+  .tabs a { flex: 1 0 auto; text-align: center; padding: 8px 4px 6px; }
+}
+@media (pointer: coarse) {
+  a, button, input { min-height: 44px; min-width: 44px; }
+  a { display: inline-flex; align-items: center; justify-content: center; max-width: 100%; vertical-align: middle; }
+}
 
 /* The guide itself: one readable column. */
 .guide { max-width: 760px; margin: 0 auto; padding: 28px 16px 56px; }
