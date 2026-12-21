@@ -266,7 +266,8 @@ GROUPS = [
     ("Range requests", "video", "range"), ("Faststart", "video", "faststart"),
     ("H.264", "video", "h264"), ("yuv420p", "video", "yuv"), ("Real size", "video", "vsize"),
     ("Duration", "video", "dur"), ("iMessage size", "platform", "imsize"), ("iMessage page", "platform", "impage"),
-    ("Discord size", "platform", "dcsize"), ("Fallback", "poster", ""),
+    ("Discord size", "platform", "dcsize"),
+    ("Fallback: poster answers", "poster", "poster_http"), ("Fallback", "poster", ""),
 ]
 
 
@@ -539,21 +540,20 @@ def support_html() -> dict:
 
 
 def verdicts(r: dict) -> dict:
-    """What each app shows for this URL. Same rules as the page: a platform
-    that plays og:video (status "plays" in support.json) plays it only if
-    every video check passes and its own rule, if any, holds (iMessage: the
-    size guideline); every other platform shows og:image (or a text-only
-    card without one)."""
+    """Shared API and browser predictions for the checked media."""
     c, ok = r["card"], {x["key"]: x["ok"] for x in r["checks"] if x["key"]}
     video_ok = bool(c["video"]) and all(
         x["ok"] for x in r["checks"] if x["group"] == "video" or x["key"] in ("video", "https", "vtype"))
     poster = "poster" if c["image"] else "none"
-    rule = {"iMessage": ok.get("imsize"), "Discord": ok.get("dcsize", True)}
+    rule = {
+        "iMessage": ok.get("imsize") and ok.get("impage", True),
+        "Discord": bool(c["image"]) and ok.get("poster_http", True) and ok.get("dcsize", True),
+    }
     sup = load_support()
     platforms = []
     for p in sup.get("platforms", []):
         name = p["platform"]
-        if p["status"] == "plays" or name in rule:
+        if p["status"] == "plays":
             res = "plays" if video_ok and rule.get(name, True) else poster
         else:
             res = poster

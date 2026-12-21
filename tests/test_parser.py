@@ -1,6 +1,7 @@
 """Metadata and media parsing with in-memory crawler responses."""
 import struct
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import server
@@ -55,6 +56,56 @@ class Metadata(unittest.TestCase):
             result = server.inspect(url)
         self.assertEqual(result["poster"], {})
         self.assertIn("Fallback: poster size readable", result["summary"]["checks_failed"])
+
+
+class VideoReport(unittest.TestCase):
+    """Use the bundled page and files, replacing only the network and ffprobe."""
+
+    def setUp(self):
+        public = Path(server.ROOT)
+        self.url = "https://example.org/"
+        self.page = (public / "index.html").read_bytes().replace(b"{{PUBLIC_URL}}", b"https://example.org")
+        self.clip = (public / "og.mp4").read_bytes()
+        self.image = (public / "og.png").read_bytes()
+        self.probe = self.enterContext(patch("server.probe", return_value={
+            "streams": [{"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p",
+                         "width": 1200, "height": 630, "r_frame_rate": "30/1"}],
+            "format": {"duration": "6.0"},
+        }))
+
+    def inspect(self, *, partial=False, range_code=206):
+        def fetch(url, ua, *, cap=server.HTML_CAP, rng=None):
+            if url == self.url:
+                return url, 200, {"content-type": "text/html"}, self.page, False
+            if url.startswith(self.url + "og.png"):
+                return url, 200, {"content-type": "image/png"}, self.image, False
+            self.assertTrue(url.startswith(self.url + "og.mp4"))
+            if rng:
+                self.assertEqual(rng, "bytes=0-1023")
+                return url, range_code, {}, self.clip[:1024], False
+            self.assertEqual(cap, server.VIDEO_CAP)
+            return url, 200, {"content-type": "video/mp4"}, self.clip, partial
+
+        with patch("server.fetch", side_effect=fetch):
+            return server.inspect(self.url)
+
+    def test_sample_card_passes_and_is_playable(self):
+        result = self.inspect()
+        self.probe.assert_called_once_with(self.clip)
+        self.assertEqual(result["summary"]["checks_failed"], [])
+        self.assertEqual(result["summary"]["video_plays_in"], ["iMessage", "Discord"])
+        self.assertIn("Video plays in: iMessage, Discord", server.to_markdown(result))
+
+    def test_truncated_video_skips_probe_and_uses_poster(self):
+        result = self.inspect(partial=True)
+        self.probe.assert_not_called()
+        self.assertEqual(result["summary"]["video_plays_in"], [])
+        self.assertEqual(result["summary"]["everywhere_else"], "poster")
+
+    def test_ignored_range_request_fails_playback(self):
+        result = self.inspect(range_code=200)
+        self.assertEqual(result["summary"]["video_plays_in"], [])
+        self.assertEqual(result["summary"]["checks_failed"], ["Range requests work (206)"])
 
 
 class MediaHeaders(unittest.TestCase):

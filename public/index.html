@@ -518,12 +518,14 @@ function media(box, card, playVideo, videoSrc) {
 // (iMessage and the Facebook group fall back to <title>), and nothing but the link on
 // Discord and X when the page has no og: or twitter: tags at all (device-tested 24 Oct 2026).
 function drawPreviews() {
-  const c = current.card, v = verdicts(), noimg = !c.image, og = c.og_tags > 0;
-  media($("i-media"), c, v.imessage !== "plays" || mode === "fallback" ? false : mode === "paused" ? "button" : true);
-  media($("d-media"), c, mode !== "fallback" && v.discord === "plays" ? "button" : false);   // Discord never autoplays
+  const c = current.card, noimg = !c.image, og = c.og_tags > 0;
+  const iVideo = resultFor("iMessage") === "plays" && mode !== "fallback";
+  const dVideo = resultFor("Discord") === "plays" && mode !== "fallback";
+  media($("i-media"), c, !iVideo ? false : mode === "paused" ? "button" : true);
+  media($("d-media"), c, dVideo ? "button" : false);   // Discord never autoplays
   media($("x-media"), c, false);
   media($("f-media"), c, false);
-  $("i-card").classList.toggle("noimg", noimg);
+  $("i-card").classList.toggle("noimg", noimg && !iVideo);
   $("d-card").classList.toggle("noimg", noimg); $("d-card").hidden = !og; $("d-bare").hidden = og;
   // X: the large card needs twitter:card=summary_large_image (or player); with og:image but no
   // twitter:card, or twitter:card=summary, X shows the small card with a square thumbnail.
@@ -533,10 +535,10 @@ function drawPreviews() {
   const th = $("xs-thumb"); th.querySelectorAll("img,.empty").forEach((n) => n.remove()); $("xs-doc").hidden = !noimg;
   if (!noimg) th.prepend(poster(c));
   $("f-card").classList.toggle("noimg", noimg);
-  const lab = (k) => mode === "fallback" ? "og:image (forced)" : v[k] !== "plays" ? "og:image"
-    : k === "discord" || mode === "paused" ? "og:video, tap to play" : "og:video";
-  $("i-lab").textContent = !noimg ? lab("imessage") : "text" + (c.icon ? " and icon" : "") + (c.title ? "" : ", no title");
-  $("d-lab").textContent = !og ? "no og tags: no embed" : noimg ? "text embed" : lab("discord");
+  const lab = (k) => mode === "fallback" ? "og:image (forced)" : resultFor(k) !== "plays" ? "og:image"
+    : k === "Discord" || mode === "paused" ? "og:video, tap to play" : "og:video";
+  $("i-lab").textContent = !noimg || iVideo ? lab("iMessage") : "text" + (c.icon ? " and icon" : "") + (c.title ? "" : ", no title");
+  $("d-lab").textContent = !og ? "no og tags: no embed" : noimg ? "text embed" : lab("Discord");
   $("x-lab").textContent = !og ? "no og tags: no card" : large ? "og:image" : noimg ? "small card, no image" : "small card: no summary_large_image";
   $("f-lab").textContent = noimg ? "text card" : "og:image";
   scaleXStrip();
@@ -564,16 +566,8 @@ $("m-fallback").onclick = () => setMode("fallback");
 $("m-paused").onclick = () => setMode("paused");
 
 // ---------- verdicts ----------
-function ok(key) { return (current.checks.find((x) => x.key === key) || {}).ok; }
-function verdicts() {
-  const d = current, c = d.card;
-  const videoOk = !!c.video && d.checks.filter((x) => x.group === "video" || ["video", "https", "vtype"].includes(x.key)).every((x) => x.ok);
-  const posterOr = c.image ? "poster" : "none";
-  return {
-    imessage: videoOk && ok("imsize") ? "plays" : posterOr,
-    discord: videoOk && ok("dcsize") !== false ? "plays" : posterOr,
-    _poster: posterOr,
-  };
+function resultFor(name) {
+  return current.platforms.find((p) => p.platform === name)?.result ?? current.summary.everywhere_else;
 }
 const RES_TEXT = { plays: "PLAYS", poster: "POSTER", still: "STILL", unknown: "MAYBE", none: "NONE" };
 const RES_TIP = { plays: "Plays the og:video", poster: "Shows og:image", still: "Shows og:image; this page doesn't meet the app's rule for playing video", unknown: "Not documented", none: "No og:image: text-only card" };
@@ -581,13 +575,10 @@ const RES_TIP = { plays: "Plays the og:video", poster: "Shows og:image", still: 
 function drawPlatforms() {
   if (!support) return;
   $("asof").textContent = `Support as of ${support.as_of}`;
-  const v = current ? verdicts() : null;
-  const keyOf = (name) => ({ "iMessage": "imessage", "Discord": "discord" })[name];
   const order = { plays: 0, poster: 1, unclear: 2 };
   const rows = [...support.platforms].sort((a, b) => order[a.status] - order[b.status]);
   $("plat").replaceChildren(...rows.map((p) => {
-    const k = keyOf(p.platform);
-    const res = v ? (k ? v[k] : v._poster) : (p.status === "plays" ? "plays" : p.status === "poster" ? "poster" : "unknown");
+    const res = current ? resultFor(p.platform) : (p.status === "plays" ? "plays" : p.status === "poster" ? "poster" : "unknown");
     return el("tr", {}, [
       el("td", { textContent: p.platform }),
       el("td", { className: "res " + res, textContent: RES_TEXT[res], title: RES_TIP[res] }),
@@ -637,19 +628,17 @@ function drawChecks() {
 }
 
 function drawVerdict() {
-  const v = verdicts(), names = { imessage: "iMessage", discord: "Discord" };
-  const plays = Object.keys(names).filter((k) => v[k] === "plays").map((k) => names[k]);
-  const bad = current.checks.filter((x) => x.ok === false && x.group !== "platform").length;
+  const plays = current.summary.video_plays_in, bad = current.summary.checks_failed.length;
   $("verdict").replaceChildren(
     el("span", {}, [el("b", { textContent: "Video plays in: " }), plays.length ? plays.join(", ") : "none"]),
-    el("span", {}, [el("b", { textContent: "Everywhere else: " }), v._poster === "poster" ? "the poster (og:image)" : "no image"]),
+    el("span", {}, [el("b", { textContent: "Everywhere else: " }), current.summary.everywhere_else === "poster" ? "the poster (og:image)" : "no image"]),
     el("span", {}, [el("b", { textContent: "Server checks: " }), bad ? `${bad} failed` : "all pass"]),
   );
   $("verdict").hidden = false;
 }
 
 function drawHero() {
-  const v = current.video || {}, p = current.poster || {}, c = current.card, ver = verdicts();
+  const v = current.video || {}, p = current.poster || {}, c = current.card;
   const kb = (b) => b ? `${Math.round(b / 1024).toLocaleString()} KB` : "";
   const vb = $("hero-v-box"); vb.replaceChildren();
   if (c.video) {
@@ -668,7 +657,7 @@ function drawHero() {
     vid.addEventListener("error", () => vb.replaceChildren(el("div", { className: "empty", textContent: "This browser could not play the file" })), { once: true });
     vb.append(vid);
   } else vb.append(el("div", { className: "empty", textContent: "No og:video on this page (optional)" }));
-  const plays = ["iMessage", "Discord"].filter((n) => ver[n.toLowerCase()] === "plays");
+  const plays = current.summary.video_plays_in;
   $("hero-v-res").replaceChildren(c.video
     ? el("span", { className: plays.length ? "ok" : "bad", textContent: plays.length ? `Plays in ${plays.join(", ")}` : "Won't play anywhere: see checks" })
     : el("span", { textContent: "None (optional): only iMessage and Discord ever play one" }));
@@ -760,8 +749,9 @@ async function run(url, trigger) {
     if (c.icon) { ico.onload = () => $("i-card").classList.add("hasico"); ico.onerror = () => $("i-card").classList.remove("hasico"); ico.src = c.icon; }
     $("d-site").textContent = c.site || c.domain || ""; $("d-t").textContent = c.title || ""; $("d-d").textContent = c.description || "";
     $("d-bare").textContent = url;
-    $("x-domain").textContent = c.domain || ""; $("x-title").textContent = c.title || c.domain || "";
-    $("xs-d").textContent = c.domain || ""; $("xs-t").textContent = c.title || ""; $("xs-desc").textContent = c.description || "";
+    const xTitle = d.tags.find(([k, value]) => k === "twitter:title" && value)?.[1] || c.title;
+    $("x-domain").textContent = c.domain || ""; $("x-title").textContent = xTitle || c.domain || "";
+    $("xs-d").textContent = c.domain || ""; $("xs-t").textContent = xTitle || ""; $("xs-desc").textContent = c.description || "";
     const shown = d.final_url.replace(/^https?:\/\//, "").replace(/\/$/, "");   // X shows a link as its URL, cut short
     $("x-bare").textContent = shown.length > 30 ? shown.slice(0, 30) + "…" : shown;
     $("f-domain").textContent = c.domain || ""; $("f-t").textContent = c.title || "";

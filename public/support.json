@@ -1,18 +1,18 @@
 {
- "as_of": "26 Oct 2026",
+ "as_of": "20 Dec 2026",
  "note": "From docs, developer reports and device tests.",
  "platforms": [
   {
    "platform": "iMessage",
    "status": "plays",
-   "note": "Autoplays the MP4 muted, looping. With autoplay off or Reduce Motion: poster with a play button. Apple's guidelines: the page itself under 1 MB; icon, image and video together under 10 MB. A video that can only be streamed (HLS) needs a tap. Device-tested 24 Oct 2026. Without og:image: a text bubble with the title, the domain and the site icon (seen 24 Oct 2026).",
+   "note": "Messages can autoplay a downloadable video. Apple lists 1 MB for HTML, 10 MB combined for icons, images and video, and recommends images at least 900 px wide. In the 24 Oct 2026 device test, MP4 looped muted. Autoplay off or Reduce Motion showed a play button. Without an image or video, the card showed the title, domain and site icon.",
    "source": "https://developer.apple.com/documentation/technotes/tn3156-create-rich-previews-for-messages",
    "source_date": "2024-04"
   },
   {
    "platform": "Discord",
    "status": "plays",
-   "note": "Inline player with a play button; does not autoplay. Device-tested 24 Oct 2026 on the Mac and iOS clients with a plain og:type website page and a direct MP4. Discord's docs only describe og:type video.* or twitter:card player; neither was needed. Without any og: or twitter: tags: no embed at all, just the link (device-tested 24 Oct 2026, Mac and iOS, on a page with only a <title> and meta description). Discord's docs say the <title> and meta description are used as a pair when there are no title and description tags; re-test. Discord's docs: MP4, WebM or MOV; the fetch returns at most 50 MB and must finish, measuring the image and video included, within 10 seconds.",
+   "note": "Use og:image and a direct HTTPS MP4, WebM or MOV. Discord documents og:type video or video.* and twitter:card player as alternatives. The fetch has a 50 MB limit and 10 seconds including media measurement. On 24 Oct 2026, Mac and iOS also played a direct MP4 on a website card after a tap. A page with only a title and description showed no embed despite the documented fallback.",
    "source": "https://docs.discord.com/developers/link-previews/overview",
    "source_date": "n.d.",
    "refresh": "Caches previews for about 30 minutes; until then, resharing the same URL shows the old card. Share it with a new query string such as ?v=2, or look it up in the Embed Debugger (discord.com/developers/embeds).",
@@ -42,8 +42,8 @@
   {
    "platform": "Slack",
    "status": "poster",
-   "note": "Classic unfurls read Open Graph and Twitter Card tags and show og:image; video players only for sites Slack handles itself, or through an app unfurl.",
-   "source": "https://docs.slack.dev/messaging/unfurling-links-in-messages/#classic_unfurl",
+   "note": "Classic unfurls read Open Graph, Twitter Cards and oEmbed. Slackbot can fetch media to check it. Expect a poster for a typical page. Apps can supply their own unfurls.",
+   "source": "https://api.slack.com/robots",
    "source_date": "n.d.",
    "refresh": "Caches each URL across the service for about 30 minutes and documents no way to clear it. Wait that long, or share the link with a new query string such as ?v=2.",
    "refresh_source": "https://api.slack.com/robots"
@@ -51,11 +51,11 @@
   {
    "platform": "Bluesky",
    "status": "poster",
-   "note": "Link cards carry a title, description and one thumbnail (app.bsky.embed.external); there is no video field.",
-   "source": "https://docs.bsky.app/docs/advanced-guides/posts#website-card-embeds",
+   "note": "The external card stores a URL, title, description and optional thumbnail in the post. Its image blob can be up to 1,000,000 bytes. The card has no og:video field.",
+   "source": "https://github.com/bluesky-social/atproto/blob/main/packages/bsky/lexicons/app/bsky/embed/external.json",
    "source_date": "n.d.",
-   "refresh": "The card is saved into each post when it's written, so a post keeps its card; a new post fetches the page again.",
-   "refresh_source": "https://docs.bsky.app/docs/advanced-guides/posts#website-card-embeds"
+   "refresh": "Create a new post to pick up a changed card. Existing posts retain the saved card.",
+   "refresh_source": "https://github.com/bluesky-social/bsky-docs/blob/main/docs/advanced-guides/posts.md#website-card-embeds"
   },
   {
    "platform": "Mastodon",
@@ -74,9 +74,11 @@
   {
    "platform": "LinkedIn",
    "status": "poster",
-   "note": "Reads og:image, title, description; no video seen.",
-   "source": "https://www.linkedin.com/post-inspector/",
-   "source_date": "n.d."
+   "note": "Set og:title, og:description, og:url and og:image. LinkedIn lists a minimum of 1200 × 627 px, a 5 MB maximum and a recommended ratio of 1.91:1.",
+   "source": "https://www.linkedin.com/help/linkedin/answer/a521928",
+   "source_date": "n.d.",
+   "refresh": "Enter the URL in LinkedIn Post Inspector to refresh the preview for new posts. Existing posts keep their preview.",
+   "refresh_source": "https://www.linkedin.com/help/linkedin/answer/a6233775"
   },
   {
    "platform": "Matrix / Element",

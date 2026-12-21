@@ -73,7 +73,7 @@ class Refusals(unittest.TestCase):
 class Verdicts(unittest.TestCase):
     def test_imessage_and_discord_play_a_good_mp4(self):
         """Both apps play og:video when every video check passes; one failed
-        video check (here faststart) drops both. Discord has no rule of its own."""
+        video check (here faststart) drops both."""
         r = {"card": {"video": "https://example.com/v.mp4", "image": "https://example.com/p.png"},
              "checks": [server.check(True, "og:video present"), server.check(True, "Video URL is absolute https"),
                         server.check(True, "og:video:type is video/mp4"), server.check(True, "H.264 video"),
@@ -95,6 +95,28 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], [])
         self.assertEqual(r["checks"][-1]["group"], "platform")    # a fact about the apps, not a failed check
 
+    def test_discord_requires_a_poster_and_messages_checks_the_page_budget(self):
+        r = {"card": {"video": "https://example.org/v.mp4", "image": None},
+             "checks": [server.check(True, "H.264 video"), server.check(True, "iMessage size guideline")]}
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["iMessage"])
+        r["card"]["image"] = "https://example.org/poster.png"
+        r["checks"].append(server.check(False, "Fallback: poster answers 200 as an image"))
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["iMessage"])
+        r["checks"][-1] = server.check(True, "Fallback: poster answers 200 as an image")
+        r["checks"].append(server.check(False, "iMessage page size guideline"))
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["Discord"])
+
+    def test_audited_platforms_have_sources_and_threads_stays_unscored(self):
+        r = {"card": {"video": None, "image": "https://example.org/p.png"}, "checks": []}
+        result = server.verdicts(r)
+        by = {p["platform"]: p for p in result["platforms"]}
+        for name in ("X (Twitter)", "iMessage", "Slack", "Discord", "LinkedIn", "Bluesky"):
+            with self.subTest(name=name):
+                self.assertTrue(by[name]["source"].startswith("https://"))
+                self.assertEqual(by[name]["result"], "poster")
+        self.assertIn("Threads", result["untested_platforms"])
+        self.assertNotIn("Threads", by)
+
     def test_refresh_guidance_comes_from_support(self):
         """Apps that document a refresh carry it with its source; the rest get null."""
         r = {"card": {"video": None, "image": "https://example.com/p.png"}, "checks": [],
@@ -106,7 +128,9 @@ class Verdicts(unittest.TestCase):
         self.assertIn("Sharing Debugger", by["Facebook"]["refresh"])
         self.assertIn("30 minutes", by["Slack"]["refresh"])
         self.assertEqual(by["Slack"]["refresh_source"], "https://api.slack.com/robots")
-        self.assertIsNone(by["LinkedIn"]["refresh"])
+        self.assertIn("Post Inspector", by["LinkedIn"]["refresh"])
+        self.assertIn("linkedin.com/help/", by["LinkedIn"]["refresh_source"])
+        self.assertIsNone(by["iMessage"]["refresh"])
         self.assertTrue(all(p["refresh_source"] for p in r["platforms"] if p["refresh"]))
         self.assertIn("?v=2", r["refresh_tip"])
         md = server.to_markdown(r)
