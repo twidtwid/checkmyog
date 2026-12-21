@@ -1,17 +1,21 @@
 """Tests for server.py. Standard library only: python3 -m unittest discover -s tests"""
-import base64
+import html
 import json
 import os
+import re
 import struct
 import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import server  # noqa: E402
+import server
 
 PNG_1200x630 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1200, 630) + b"\x08\x02\x00\x00\x00" + b"\x00" * 64
 
@@ -39,7 +43,9 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(server.image_size(b"not an image"))
 
     def test_mp4_faststart_order(self):
-        box = lambda name, n=0: struct.pack(">I4s", 8 + n, name) + b"\x00" * n  # noqa: E731
+        def box(name, n=0):
+            return struct.pack(">I4s", 8 + n, name) + b"\x00" * n
+
         self.assertEqual(server.mp4_boxes(box(b"ftyp", 8) + box(b"moov", 16) + box(b"mdat", 4)), ["ftyp", "moov", "mdat"])
 
     def test_meta_parser(self):
@@ -67,7 +73,7 @@ class Refusals(unittest.TestCase):
 class Verdicts(unittest.TestCase):
     def test_imessage_and_discord_play_a_good_mp4(self):
         """Both apps play og:video when every video check passes; one failed
-        video check (here faststart) drops both. Discord has no rule of its own."""
+        video check (here faststart) drops both."""
         r = {"card": {"video": "https://example.com/v.mp4", "image": "https://example.com/p.png"},
              "checks": [server.check(True, "og:video present"), server.check(True, "Video URL is absolute https"),
                         server.check(True, "og:video:type is video/mp4"), server.check(True, "H.264 video"),
@@ -89,6 +95,28 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], [])
         self.assertEqual(r["checks"][-1]["group"], "platform")    # a fact about the apps, not a failed check
 
+    def test_discord_requires_a_poster_and_messages_checks_the_page_budget(self):
+        r = {"card": {"video": "https://example.org/v.mp4", "image": None},
+             "checks": [server.check(True, "H.264 video"), server.check(True, "iMessage size guideline")]}
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["iMessage"])
+        r["card"]["image"] = "https://example.org/poster.png"
+        r["checks"].append(server.check(False, "Fallback: poster answers 200 as an image"))
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["iMessage"])
+        r["checks"][-1] = server.check(True, "Fallback: poster answers 200 as an image")
+        r["checks"].append(server.check(False, "iMessage page size guideline"))
+        self.assertEqual(server.verdicts(r)["summary"]["video_plays_in"], ["Discord"])
+
+    def test_audited_platforms_have_sources_and_threads_stays_unscored(self):
+        r = {"card": {"video": None, "image": "https://example.org/p.png"}, "checks": []}
+        result = server.verdicts(r)
+        by = {p["platform"]: p for p in result["platforms"]}
+        for name in ("X (Twitter)", "iMessage", "Slack", "Discord", "LinkedIn", "Bluesky"):
+            with self.subTest(name=name):
+                self.assertTrue(by[name]["source"].startswith("https://"))
+                self.assertEqual(by[name]["result"], "poster")
+        self.assertIn("Threads", result["untested_platforms"])
+        self.assertNotIn("Threads", by)
+
     def test_refresh_guidance_comes_from_support(self):
         """Apps that document a refresh carry it with its source; the rest get null."""
         r = {"card": {"video": None, "image": "https://example.com/p.png"}, "checks": [],
@@ -100,7 +128,9 @@ class Verdicts(unittest.TestCase):
         self.assertIn("Sharing Debugger", by["Facebook"]["refresh"])
         self.assertIn("30 minutes", by["Slack"]["refresh"])
         self.assertEqual(by["Slack"]["refresh_source"], "https://api.slack.com/robots")
-        self.assertIsNone(by["LinkedIn"]["refresh"])
+        self.assertIn("Post Inspector", by["LinkedIn"]["refresh"])
+        self.assertIn("linkedin.com/help/", by["LinkedIn"]["refresh_source"])
+        self.assertIsNone(by["iMessage"]["refresh"])
         self.assertTrue(all(p["refresh_source"] for p in r["platforms"] if p["refresh"]))
         self.assertIn("?v=2", r["refresh_tip"])
         md = server.to_markdown(r)
@@ -174,15 +204,19 @@ class EndToEnd(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         server._safe_ip, server.ALLOWED_PORTS, server.POSTHOG_KEY = cls._orig
-        cls.site.shutdown()
-        cls.app.shutdown()
+        for httpd in (cls.site, cls.app):
+            httpd.shutdown()
+            httpd.server_close()
+
+    def setUp(self):
+        self.enterContext(patch.object(server, "_hits", {}))
+        self.enterContext(patch.object(server, "_self_cache", {}))
+        self.enterContext(patch.object(server, "_checks", 0))
+        self.enterContext(patch.object(server, "COUNTER_PATH", ""))
 
     def get(self, path):
-        try:
-            with urllib.request.urlopen(self.base + path, timeout=10) as r:
-                return r.status, r.headers.get("Content-Type"), r.read().decode()
-        except urllib.error.HTTPError as e:
-            return e.code, e.headers.get("Content-Type"), e.read().decode()
+        status, headers, body = self.raw(path)
+        return status, headers.get("Content-Type"), body.decode()
 
     def test_long_domain_host_serves_its_own_page(self):
         import http.client
@@ -199,8 +233,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn(f'<link rel="canonical" href="https://{host}/">', body)
         self.assertIn("Check My OG", self.get("/")[2])  # the main host is still the checker
         for name, magic in (("/long-og.png", b"\x89PNG"), ("/long-og.mp4", b"ftyp")):
-            with urllib.request.urlopen(self.base + name, timeout=10) as rr:
-                self.assertIn(magic, rr.read(32))
+            code, _, data = self.raw(name)
+            self.assertEqual(code, 200)
+            self.assertIn(magic, data[:32])
 
     def test_app_redirects_http_to_https_except_the_long_domain(self):
         import http.client
@@ -253,6 +288,58 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.get("/api/inspect")[0], 400)
         self.assertEqual(self.get("/api/inspect?url=http://10.0.0.1/")[0], 400)
 
+    def test_bad_urls_return_json_even_for_markdown(self):
+        for url in (" ", "http://[broken", "https://example.org:invalid/", "ftp://example.org/", "http://10.0.0.1/"):
+            with self.subTest(url=url), patch("server._safe_ip", side_effect=server.Refused("blocked")) as resolve:
+                code, headers, body = self.raw("/api/inspect?" + urlencode({"url": url, "format": "md"}))
+                self.assertEqual((code, headers["Content-Type"]), (400, "application/json"))
+                self.assertTrue(json.loads(body)["error"])
+                self.assertEqual(resolve.call_count, int(url == "http://10.0.0.1/"))
+        self.assertEqual(json.loads(self.get("/api/stats")[2])["checks"], 0)
+
+    def test_alias_and_accept_preserve_nested_query(self):
+        url = f"http://127.0.0.1:{self.port}/?a=1&b=two%20words"
+        path = "/api/check?" + urlencode({"url": url})
+        code, headers, body = self.raw(path, headers={"Accept": "text/markdown"})
+        self.assertEqual(code, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/markdown"))
+        self.assertEqual(body.decode().splitlines()[0], "# Check My OG: " + url)
+        self.assertEqual(json.loads(self.get(path)[2])["url"], url)
+
+    def test_rate_window_is_per_client_and_expires(self):
+        path = "/api/inspect?" + urlencode({"url": f"http://127.0.0.1:{self.port}/"})
+        with patch.object(server, "RATE", (1, 60)), patch.object(server, "CLIENT_IP_HEADER", "X-Client"):
+            self.assertEqual(self.raw(path, headers={"X-Client": "a"})[0], 200)
+            code, headers, body = self.raw(path, headers={"X-Client": "a"})
+            self.assertEqual((code, headers["Access-Control-Allow-Origin"]), (429, "*"))
+            self.assertIn("error", json.loads(body))
+            self.assertEqual(self.raw(path, headers={"X-Client": "b"})[0], 200)
+            server._hits["a"] = [time.time() - 61]
+            self.assertEqual(self.raw(path, headers={"X-Client": "a"})[0], 200)
+            self.assertEqual(json.loads(self.get("/api/stats")[2])["checks"], 3)
+
+    def test_direct_mode_ignores_forwarded_ip(self):
+        with patch.object(server, "CLIENT_IP_HEADER", ""), patch.object(server, "RATE", (1, 60)):
+            self.assertEqual(self.raw("/api/check", headers={"Fly-Client-IP": "a"})[0], 400)
+            self.assertEqual(self.raw("/api/inspect", headers={"Fly-Client-IP": "b"})[0], 429)
+
+    def test_upstream_failure_returns_json_and_releases_slot(self):
+        path = f"/api/inspect?url=http://127.0.0.1:{self.port}/"
+        slots = threading.BoundedSemaphore(1)
+        with patch.object(server, "_slots", slots), patch.object(server, "fetch", side_effect=TimeoutError()):
+            code, headers, body = self.raw(path)
+            self.assertEqual((code, headers["Content-Type"]), (502, "application/json"))
+            self.assertIn("error", json.loads(body))
+            self.assertTrue(slots.acquire(blocking=False))
+        self.assertEqual(json.loads(self.get("/api/stats")[2])["checks"], 0)
+
+    def test_preflight_does_not_consume_a_check(self):
+        code, headers, body = self.raw("/api/inspect", "OPTIONS")
+        self.assertEqual((code, body), (204, b""))
+        self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(headers["Access-Control-Allow-Headers"], "*")
+        self.assertEqual(server._hits, {})
+
     def test_templates_filled(self):
         for path in ("/", "/llms.txt", "/openapi.json"):
             code, _, body = self.get(path)
@@ -268,15 +355,14 @@ class EndToEnd(unittest.TestCase):
     def test_page_reads_without_javascript(self):
         """Crawlers that run no script still get the platform table, the refresh
         list and the FAQ, and the FAQ's structured data matches what is shown."""
-        import html as h, re as r
         body = self.get("/")[2]
         self.assertIn("<td>iMessage</td>", body)
         self.assertIn('class="res plays"', body)
         self.assertIn("<b>Discord: </b>", body)
         self.assertNotIn("Loading…", body)
-        blocks = [json.loads(b) for b in r.findall(r'<script type="application/ld\+json">(.*?)</script>', body, r.S)]
+        blocks = [json.loads(b) for b in re.findall(r'<script type="application/ld\+json">(.*?)</script>', body, re.DOTALL)]
         faq = next(x for x in blocks[0] if x["@type"] == "FAQPage")
-        shown = h.unescape(r.sub(r"<[^>]+>", " ", body))
+        shown = html.unescape(re.sub(r"<[^>]+>", " ", body))
         for q in faq["mainEntity"]:
             self.assertIn(q["name"], shown)
             self.assertIn(q["acceptedAnswer"]["text"], shown)
@@ -284,9 +370,12 @@ class EndToEnd(unittest.TestCase):
     def test_guide_pages(self):
         """Each guide is filled, marks its own tab, names itself canonical, is in the
         sitemap, and its FAQ structured data matches what is shown."""
-        import html as h, re as r
-        sitemap = open(os.path.join(server.ROOT, "sitemap.xml"), encoding="utf-8").read()
-        squash = lambda s: " ".join(s.split())  # noqa: E731 — line breaks inside a <p>
+        with open(os.path.join(server.ROOT, "sitemap.xml"), encoding="utf-8") as f:
+            sitemap = f.read()
+
+        def squash(s):
+            return " ".join(s.split())
+
         for path, label, name in server.GUIDES:
             with self.subTest(path=path):
                 self.assertIn(f"<loc>https://checkmyog.com{path}</loc>", sitemap)
@@ -297,10 +386,10 @@ class EndToEnd(unittest.TestCase):
                 if not name:
                     continue
                 self.assertIn(f'<link rel="canonical" href="{server.PUBLIC_URL}{path}">', body)
-                self.assertEqual(len(r.findall(r"<h1[ >]", body)), 1)
-                blocks = [json.loads(b) for b in r.findall(r'<script type="application/ld\+json">(.*?)</script>', body, r.S)]
+                self.assertEqual(len(re.findall(r"<h1[ >]", body)), 1)
+                blocks = [json.loads(b) for b in re.findall(r'<script type="application/ld\+json">(.*?)</script>', body, re.DOTALL)]
                 faq = next(x for x in blocks[0] if x["@type"] == "FAQPage")
-                shown = squash(h.unescape(r.sub(r"<[^>]+>", "", r.sub(r"<(script|style)\b.*?</\1>", "", body, flags=r.S))))
+                shown = squash(html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<(script|style)\b.*?</\1>", "", body, flags=re.DOTALL))))
                 for q in faq["mainEntity"]:
                     self.assertIn(squash(q["name"]), shown)
                     self.assertIn(squash(q["acceptedAnswer"]["text"]), shown)
@@ -320,12 +409,8 @@ class EndToEnd(unittest.TestCase):
         size = os.path.getsize(os.path.join(server.ROOT, "og.mp4"))
 
         def fetch(rng):
-            req = urllib.request.Request(self.base + "/og.mp4?v=1", headers={"Range": rng})
-            try:
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    return r.status, r.headers, r.read()
-            except urllib.error.HTTPError as e:
-                return e.code, e.headers, e.read()
+            return self.raw("/og.mp4?v=1", headers={"Range": rng})
+
         code, h, body = fetch("bytes=0-1023")
         self.assertEqual((code, h["Content-Range"], len(body), h["Content-Type"]),
                          (206, f"bytes 0-1023/{size}", 1024, "video/mp4"))
@@ -402,7 +487,8 @@ class EndToEnd(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, r.headers, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.headers, e.read()
+            with e:
+                return e.code, e.headers, e.read()
 
     def test_head_is_get_without_the_body(self):
         """Templates, endpoints, static files and 404s alike: same status and
@@ -444,6 +530,7 @@ class Analytics(unittest.TestCase):
         finally:
             server.POSTHOG_KEY, server.POSTHOG_HOST = orig
             cap.shutdown()
+            cap.server_close()
         path, ev = got[0]
         self.assertEqual(path, "/i/v0/e/")
         self.assertEqual((ev["api_key"], ev["event"]), ("phc_test", "check_served"))

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check My OG: fetch a page as a link-preview crawler would, check its Open
 Graph tags and its og:video and og:image files, and serve a page that previews
 the cards.
@@ -43,6 +42,7 @@ import time
 import urllib.request
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
@@ -86,6 +86,8 @@ def _safe_ip(host: str, port: int) -> str:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
         raise Refused(f"cannot resolve {host}")
+    if not infos:
+        raise Refused(f"cannot resolve {host}")
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global or ip.is_multicast:
@@ -93,37 +95,59 @@ def _safe_ip(host: str, port: int) -> str:
     return infos[0][4][0]
 
 
+def _page_url(url: str) -> str:
+    # Accept a bare domain, but never reinterpret another scheme as an HTTPS host.
+    if re.match(r"^[a-z][a-z0-9+.-]*://", url, re.IGNORECASE):
+        return url
+    return "https://" + url
+
+
+def _target(url: str):
+    try:
+        u = urlsplit(url)
+        port = u.port
+    except ValueError as exc:
+        raise Refused("invalid URL or port") from exc
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise Refused("only http(s) URLs")
+    if u.username is not None:
+        raise Refused("URLs with credentials are not supported")
+    if port is None:
+        port = 443 if u.scheme == "https" else 80
+    if port not in ALLOWED_PORTS:
+        raise Refused("only ports 80 and 443")
+    return u, port
+
+
 def fetch(url: str, ua: str, method: str = "GET", rng: str | None = None,
           cap: int = HTML_CAP, hops: int = 5):
     """One request with redirects followed by hand. Returns
     (final_url, status, headers{lower: value}, body bytes, truncated)."""
     for _ in range(hops + 1):
-        u = urlsplit(url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise Refused("only http(s) URLs")
-        port = u.port or (443 if u.scheme == "https" else 80)
-        if port not in ALLOWED_PORTS:
-            raise Refused("only ports 80 and 443")
+        u, port = _target(url)
         ip = _safe_ip(u.hostname, port)
-        sock = socket.create_connection((ip, port), timeout=TIMEOUT)
-        if u.scheme == "https":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
         conn = http.client.HTTPConnection(u.hostname, port, timeout=TIMEOUT)
-        conn.sock = sock
-        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-        headers = {"User-Agent": ua, "Accept": "*/*", "Accept-Encoding": "identity"}
-        if rng:
-            headers["Range"] = rng
-        conn.request(method, path, headers=headers)
-        r = conn.getresponse()
-        hdrs = {k.lower(): v for k, v in r.getheaders()}
-        if r.status in (301, 302, 303, 307, 308) and "location" in hdrs:
+        try:
+            conn.sock = socket.create_connection((ip, port), timeout=TIMEOUT)
+            if u.scheme == "https":
+                conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=u.hostname)
+            path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+            headers = {"User-Agent": ua, "Accept": "*/*", "Accept-Encoding": "identity"}
+            if rng:
+                headers["Range"] = rng
+            conn.request(method, path, headers=headers)
+            r = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in r.getheaders()}
+            if r.status in (301, 302, 303, 307, 308) and "location" in hdrs:
+                try:
+                    url = urljoin(url, hdrs["location"])
+                except ValueError as exc:
+                    raise Refused("invalid redirect URL") from exc
+                continue
+            body = b"" if method == "HEAD" else r.read(cap + 1)
+            return url, r.status, hdrs, body[:cap], len(body) > cap
+        finally:
             conn.close()
-            url = urljoin(url, hdrs["location"])
-            continue
-        body = b"" if method == "HEAD" else r.read(cap + 1)
-        conn.close()
-        return url, r.status, hdrs, body[:cap], len(body) > cap
     raise Refused("too many redirects")
 
 
@@ -181,20 +205,23 @@ def mp4_boxes(data: bytes) -> list[str]:
 
 def image_size(data: bytes):
     """(format, width, height) from a PNG, JPEG, GIF or WebP header, else None."""
+    def dimensions(fmt, width, height):
+        return (fmt, width, height) if width and height else None
+
     if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
-        return ("png",) + struct.unpack(">II", data[16:24])
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return ("gif",) + struct.unpack("<HH", data[6:10])
+        return dimensions("png", *struct.unpack(">II", data[16:24]))
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return dimensions("gif", *struct.unpack("<HH", data[6:10]))
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         chunk = data[12:16]
-        if chunk == b"VP8X":
+        if chunk == b"VP8X" and len(data) >= 30:
             w = int.from_bytes(data[24:27], "little") + 1
             h = int.from_bytes(data[27:30], "little") + 1
             return ("webp", w, h)
-        if chunk == b"VP8 ":
+        if chunk == b"VP8 " and len(data) >= 30:
             w, h = struct.unpack("<HH", data[26:30])
-            return ("webp", w & 0x3FFF, h & 0x3FFF)
-        if chunk == b"VP8L":
+            return dimensions("webp", w & 0x3FFF, h & 0x3FFF)
+        if chunk == b"VP8L" and len(data) >= 25:
             b = data[21:25]
             w = 1 + (((b[1] & 0x3F) << 8) | b[0])
             h = 1 + (((b[3] & 0xF) << 10) | (b[2] << 2) | ((b[1] & 0xC0) >> 6))
@@ -209,7 +236,7 @@ def image_size(data: bytes):
             seg = struct.unpack(">H", data[i + 2:i + 4])[0]
             if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
                 h, w = struct.unpack(">HH", data[i + 5:i + 9])
-                return ("jpeg", w, h)
+                return dimensions("jpeg", w, h)
             i += 2 + seg
     return None
 
@@ -221,7 +248,7 @@ def probe(data: bytes) -> dict:
         try:
             res = subprocess.run(
                 ["ffprobe", "-v", "error", "-print_format", "json", "-show_format",
-                 "-show_streams", f.name], capture_output=True, text=True, timeout=20)
+                 "-show_streams", f.name], capture_output=True, text=True, timeout=20, check=False)
             return json.loads(res.stdout or "{}")
         except Exception as e:      # noqa: BLE001 — report, never 500
             return {"error": str(e)}
@@ -239,7 +266,8 @@ GROUPS = [
     ("Range requests", "video", "range"), ("Faststart", "video", "faststart"),
     ("H.264", "video", "h264"), ("yuv420p", "video", "yuv"), ("Real size", "video", "vsize"),
     ("Duration", "video", "dur"), ("iMessage size", "platform", "imsize"), ("iMessage page", "platform", "impage"),
-    ("Discord size", "platform", "dcsize"), ("Fallback", "poster", ""),
+    ("Discord size", "platform", "dcsize"),
+    ("Fallback: poster answers", "poster", "poster_http"), ("Fallback", "poster", ""),
 ]
 
 
@@ -256,20 +284,25 @@ def note(label, detail=""):
     return {"ok": None, "info": True, "label": label, "detail": detail, "group": group, "key": ""}
 
 
+IMAGE_TAGS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
+VIDEO_TAGS = ("og:video:secure_url", "og:video", "og:video:url")
+
+
 def inspect(url: str) -> dict:
-    if not re.match(r"^https?://", url):
-        url = "https://" + url
-    final, status, hdrs, body, page_trunc = fetch(url, UA["x"])
+    url = _page_url(url)
+    final, status, _, body, page_trunc = fetch(url, UA["x"])
     p = Meta()
     p.feed(body.decode("utf-8", "replace"))
     tags = p.tags
-    base = final
-    absu = lambda v: urljoin(base, v) if v else None  # noqa: E731
+
+    def absu(value):
+        return urljoin(final, value) if value else None
+
     card = {
         "title": first(tags, "og:title", "twitter:title") or p.title.strip(),
         "description": first(tags, "og:description", "twitter:description", "description"),
-        "image": absu(first(tags, "og:image", "og:image:secure_url", "twitter:image")),
-        "video": absu(first(tags, "og:video:secure_url", "og:video", "og:video:url")),
+        "image": absu(first(tags, *IMAGE_TAGS)),
+        "video": absu(first(tags, *VIDEO_TAGS)),
         "video_type": first(tags, "og:video:type"),
         "video_w": first(tags, "og:video:width"),
         "video_h": first(tags, "og:video:height"),
@@ -285,23 +318,20 @@ def inspect(url: str) -> dict:
     checks = [check(status == 200, "Page answers 200 to Twitterbot", f"HTTP {status}, {final}"),
               check(not page_trunc and len(body) <= 1024 * 1024, "iMessage page size guideline (HTML ≤ 1 MB)",
                     f"{len(body) / 1024:,.0f} KB" + (" or more" if page_trunc else ""))]
-    raw_video = first(tags, "og:video", "og:video:url", "og:video:secure_url")
     # Does Facebook's crawler get the same page? Judged on the tag that matters most for this page.
     _, fb_status, _, fb_body, _ = fetch(url, UA["facebook"])
-    if raw_video:
-        checks.append(check(fb_status == 200 and b"og:video" in fb_body,
-                            "Facebook crawler sees og:video too", f"HTTP {fb_status}"))
-    elif card["image"]:
+    if card["video"] or card["image"]:
         fbp = Meta()
         fbp.feed(fb_body.decode("utf-8", "replace"))
-        checks.append(check(fb_status == 200 and bool(first(fbp.tags, "og:image", "og:image:secure_url", "twitter:image")),
-                            "Facebook crawler sees og:image too", f"HTTP {fb_status}"))
+        kind, keys = ("video", VIDEO_TAGS) if card["video"] else ("image", IMAGE_TAGS)
+        checks.append(check(fb_status == 200 and bool(first(fbp.tags, *keys)),
+                            f"Facebook crawler sees og:{kind} too", f"HTTP {fb_status}"))
     else:
         checks.append(check(fb_status == 200, "Facebook crawler gets the page too", f"HTTP {fb_status}"))
     checks.append(check(bool(card["image"]), "og:image present (the poster)", card["image"] or "missing"))
     checks.append(check(card["twitter_card"] in ("summary_large_image", "player"), "twitter:card is summary_large_image",
                         card["twitter_card"] or "missing"))
-    if raw_video:
+    if card["video"]:
         checks.append(check(True, "og:video present", card["video"]))
     else:
         # Not a failure: most pages have no video, and only iMessage and Discord ever play one.
@@ -431,7 +461,7 @@ def track(event: str, client: str, ua: str, props: dict) -> None:
                                          headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=5).close()
         except Exception:      # noqa: BLE001 — analytics must never break a check
-            pass
+            return
     threading.Thread(target=send, daemon=True).start()
 
 
@@ -510,21 +540,20 @@ def support_html() -> dict:
 
 
 def verdicts(r: dict) -> dict:
-    """What each app shows for this URL. Same rules as the page: a platform
-    that plays og:video (status "plays" in support.json) plays it only if
-    every video check passes and its own rule, if any, holds (iMessage: the
-    size guideline); every other platform shows og:image (or a text-only
-    card without one)."""
+    """Shared API and browser predictions for the checked media."""
     c, ok = r["card"], {x["key"]: x["ok"] for x in r["checks"] if x["key"]}
     video_ok = bool(c["video"]) and all(
         x["ok"] for x in r["checks"] if x["group"] == "video" or x["key"] in ("video", "https", "vtype"))
     poster = "poster" if c["image"] else "none"
-    rule = {"iMessage": ok.get("imsize"), "Discord": ok.get("dcsize", True)}
+    rule = {
+        "iMessage": ok.get("imsize") and ok.get("impage", True),
+        "Discord": bool(c["image"]) and ok.get("poster_http", True) and ok.get("dcsize", True),
+    }
     sup = load_support()
     platforms = []
     for p in sup.get("platforms", []):
         name = p["platform"]
-        if p["status"] == "plays" or name in rule:
+        if p["status"] == "plays":
             res = "plays" if video_ok and rule.get(name, True) else poster
         else:
             res = poster
@@ -547,6 +576,9 @@ def verdicts(r: dict) -> dict:
 
 
 def to_markdown(r: dict) -> str:
+    def cell(t):
+        return str(t).replace("|", "\\|").replace("\n", " ")
+
     c, sm, v, p = r["card"], r["summary"], r.get("video") or {}, r.get("poster") or {}
     out = [f"# Check My OG: {r['final_url']}", ""]
     out.append(f"- Video plays in: {', '.join(sm['video_plays_in']) or 'none'}")
@@ -579,7 +611,6 @@ def to_markdown(r: dict) -> str:
             res = "NOTE"
         else:
             res = ("YES" if x["ok"] else "NO") if x["group"] == "platform" else ("PASS" if x["ok"] else "FAIL")
-        cell = lambda t: str(t).replace("|", "\\|").replace("\n", " ")  # noqa: E731
         label = x["label"]
         if label.startswith("Fallback: "):        # the group column says it; start the sentence instead
             label = label[len("Fallback: "):]
@@ -602,9 +633,11 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=ROOT, **kwargs)
 
-    extensions_map = {**SimpleHTTPRequestHandler.extensions_map,
-                      ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
-                      ".json": "application/json", ".mp4": "video/mp4"}
+    extensions_map: ClassVar[dict] = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
+        ".json": "application/json", ".mp4": "video/mp4",
+    }
 
     def send_head(self):
         """Static files, plus the single byte range SimpleHTTPRequestHandler
@@ -633,15 +666,19 @@ class Handler(SimpleHTTPRequestHandler):
         return io.BytesIO(body)
 
     # Files served with {{PUBLIC_URL}}, {{POSTHOG_KEY}}, {{POSTHOG_HOST}} and {{HOST_URL}} filled in.
-    TEMPLATES = {"/": ("index.html", "text/html; charset=utf-8"),
-                 "/index.html": ("index.html", "text/html; charset=utf-8"),
-                 "/llms.txt": ("llms.txt", "text/plain; charset=utf-8"),
-                 "/openapi.json": ("openapi.json", "application/json")}
+    TEMPLATES: ClassVar[dict] = {
+        "/": ("index.html", "text/html; charset=utf-8"),
+        "/index.html": ("index.html", "text/html; charset=utf-8"),
+        "/llms.txt": ("llms.txt", "text/plain; charset=utf-8"),
+        "/openapi.json": ("openapi.json", "application/json"),
+    }
     TEMPLATES.update({path: (name, "text/html; charset=utf-8") for path, _, name in GUIDES if name})
     # Other hostnames this app answers for, each with its own front page: the
     # 77-character test domain serves a page whose og set is correct, so whatever an
     # app does with that link, it is the length of the domain and nothing else.
-    HOST_PAGES = {"thisisaridiculouslylongdomainnamemadeonlytotestyourlinkpreviews.international": "long.html"}
+    HOST_PAGES: ClassVar[dict] = {
+        "thisisaridiculouslylongdomainnamemadeonlytotestyourlinkpreviews.international": "long.html",
+    }
 
     def _template(self, name, ctype):
         with open(os.path.join(ROOT, name), encoding="utf-8") as f:
@@ -748,7 +785,11 @@ class Handler(SimpleHTTPRequestHandler):
         if not url:
             return self._json(400, {"error": "Give a URL: /api/inspect?url=https://example.com/"})
         ua = self.headers.get("User-Agent") or ""
-        props = {"url": url, "domain": urlsplit(url if "://" in url else "https://" + url).hostname,
+        try:
+            target, _ = _target(_page_url(url))
+        except Refused as exc:
+            return self._json(400, {"error": str(exc)})
+        props = {"url": url, "domain": target.hostname,
                  "format": "md" if md else "json",
                  "via": "web" if self.headers.get("X-Checkmyog-Client") == "web" else "api",
                  "trigger": self.headers.get("X-Checkmyog-Trigger") or "api"}

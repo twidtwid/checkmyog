@@ -20,8 +20,8 @@ URL-encode the `url` parameter if it has its own query string. `/api/check` is a
 
 ## JSON response, the fields that matter
 
-- `summary.video_plays_in`: apps that will play og:video for this URL (today `["iMessage", "Discord"]` for a good MP4, or `[]`).
-- `summary.everywhere_else`: `"poster"` (og:image shown) or `"none"` (text-only card).
+- `summary.video_plays_in` lists predicted players for this URL. It may contain iMessage, Discord, both or neither.
+- `summary.everywhere_else` is `poster` if the checker found an image URL, otherwise `none`. Read the poster checks for load failures. A client may show text or just a link.
 - `summary.checks_failed`: labels of failed checks; empty means everything passed. A page without og:video is not failed for it: that row is a note (`ok: null`, `info: true`) and counts in neither direction.
 - `platforms[]`: `{platform, result: "plays"|"poster"|"none", note, source, refresh, refresh_source}` per app. `refresh` says how to clear that app's cached preview, where the app documents one; otherwise it is null.
 - `refresh_tip`: the general fix when an app keeps showing an old preview after the tags changed.
@@ -33,20 +33,20 @@ URL-encode the `url` parameter if it has its own query string. `/api/check` is a
 
 Errors are JSON `{"error": "..."}` with status 400 (bad or refused URL: private addresses, ports other than 80/443, non-http schemes), 429 (rate limit), 502 (the target failed to answer) or 503 (busy; retry in a few seconds).
 
-## What the results mean (as of 24 Oct 2026)
+## What the results mean (reviewed 20 Dec 2026)
 
-- iMessage plays og:video (device-tested 24 Oct 2026: autoplays muted and loops; poster with a play button when the recipient has autoplay off or Reduce Motion on). Apple's size figures are guidelines, not hard limits: the page itself under 1 MB, and icon, image and video together under 10 MB. The checker adds the video and the poster for that figure; over it, the iMessage verdict is the poster, while Discord can still play the same video.
-- Discord plays it too, as an inline player with a play button; it never autoplays. Discord's docs: MP4, WebM or MOV, at most 50 MB fetched, and the whole fetch within 10 seconds. Device-tested 24 Oct 2026 on the Mac and iOS clients with a plain og:type website page and a direct MP4. Discord's docs only describe og:type video.* or twitter:card player; neither was needed, so do not tell a site to declare og:type video on a normal page: it misdescribes the page to every other consumer.
-- X (Twitter), Facebook, Telegram, WhatsApp, Slack, LinkedIn, Bluesky, Mastodon, Signal and Matrix (Element) show og:image. Facebook and Telegram were tested on devices; the rest follow each platform's own documentation (sources in support.json). The viral "og:video works on X" posts were screen recordings of iMessage.
-- So og:image is what most people see: it must exist, be 1.91:1 and at least 600 px wide (Apple suggests 900 or more), and match the video's first frame if there is a video.
-- og:video is optional. Most pages have none, only iMessage and Discord ever play one, and a page without it previews fine everywhere, so its absence is reported as a note, not a failure. Add one only if an autoplaying loop in Messages is worth the work.
+- Messages can autoplay downloadable videos. The 24 Oct 2026 device test showed muted looping and a play button with autoplay off or Reduce Motion on. The checker applies Apple’s 1 MB page and 10 MB combined resource guidelines to playback. It estimates the latter from the video and poster, excluding icons.
+- Discord documents an og:image poster and a direct HTTPS MP4, WebM or MOV. It allows 50 MB and 10 seconds including media measurement. The checker tests MP4 compatibility and poster delivery. It does not time Discord’s fetch. Discord documents og:type video or video.* and twitter:card player as alternatives. A website card also played after a tap in the 24 Oct 2026 Mac and iOS tests.
+- The checker predicts posters for ordinary link cards on X, Facebook, Telegram, WhatsApp, Slack, LinkedIn, Bluesky, Mastodon, Signal and Matrix. See support.json for sources and dates. Threads remains untested for og:video.
+- Aim for a 1200 × 630 og:image. The general check starts at 600 px wide near 1.91:1. Apple recommends at least 900 px. LinkedIn lists a 1200 × 627 minimum and a 5 MB maximum.
+- A missing og:video is a note and does not affect the score.
 
 ## Advice an agent should give
 
 - Video: H.264 (High or Main), yuv420p, MP4 with faststart (moov before mdat), served as video/mp4 over https with range requests (206), well under 10 MB, ideally a short loop with no audio. The size figure is Apple's guideline; the codec, pixel format and faststart advice is what plays most widely, not a published rule.
 - Tags: og:video, og:video:secure_url, og:video:type=video/mp4, og:video:width, og:video:height, plus og:image (the poster) with og:image:width/height and og:image:alt, and twitter:card=summary_large_image.
 - Version the video URL (for example `?v=<hash>`) when the file changes; previews are cached by URL.
-- Old preview still showing after a fix: Discord caches for about 30 minutes (share the URL with `?v=2`, or use its Embed Debugger); Facebook re-scrapes from the Sharing Debugger but caches images by URL; Bluesky saves the card into each post, so only a new post picks up changes. Other apps document no refresh: share a new URL.
+- For stale previews, try LinkedIn Post Inspector for new posts, Facebook Sharing Debugger or Discord Embed Debugger. Discord and Slack cache URLs for about 30 minutes. Bluesky saves the card in each post. Version changed media URLs too.
 - A known-good page to test any app with: {{PUBLIC_URL}}/ itself (its tags, video and poster pass every check).
 - A known-good page on the longest label the DNS allows (63 characters, 77 with the TLD), to see what an app does with a very long domain: https://thisisaridiculouslylongdomainnamemadeonlytotestyourlinkpreviews.international/ (og:image, og:video, every check passes).
 - X draws the title (twitter:title, else og:title) in a dark strip at the bottom-left of the card image: one line of 13 px white text, 12 px from the left, right and bottom edges, cut with an ellipsis, as wide as the title up to the full width. The domain is not on the image; it sits under the card as "From example.com". The strip keeps its size while the card shrinks with the screen, so on a phone (image about 306 px wide) it covers the bottom 40 px of the image, and a long title the whole width of that band: keep text and logos out of it. Keep important content away from the edges too: some apps crop to a different aspect or round the corners. Measured on x.com at desktop and 390 px phone widths, 24 Oct 2026.
@@ -54,7 +54,7 @@ Errors are JSON `{"error": "..."}` with status 400 (bad or refused URL: private 
 
 ## Pages without og:image, or without any og tags
 
-- No og:image: iMessage and Facebook still make a text-only card from og:title or the page <title> (tested 24 Oct 2026); LinkedIn, Slack and WhatsApp don't document this case. iMessage adds the site icon (apple-touch-icon, else the favicon; `card.icon` in the API). Discord makes a text embed, X a small summary card.
+- Without og:image or playable video, iMessage and Facebook can make a text card from og:title or the page title (tested 24 Oct 2026). Messages may add the site icon (`card.icon`). Discord can show a text embed and X a small summary card.
 - No og: or twitter: tags at all (`card.og_tags` is 0): Discord shows no embed and X no card, just the link. Device-tested 24 Oct 2026 on Discord (Mac and iOS) with a page that had only a <title> and a meta description; Facebook's Sharing Debugger and Messages showed text cards for the same page. Discord's docs say it falls back to the <title> and meta description as a pair; the device test did not show that, so re-test before relying on either. Slack's platform blog says it falls back to the meta description and shows no unfurl without one (https://medium.com/slack-developer-blog/everything-you-ever-wanted-to-know-about-unfurling-but-were-afraid-to-ask-or-how-to-make-your-e64b4bb9254).
 
 ## Specs
@@ -62,7 +62,7 @@ Errors are JSON `{"error": "..."}` with status 400 (bad or refused URL: private 
 - Open Graph protocol (defines og:video and og:image and their structured properties): https://ogp.me/ (see https://ogp.me/#structured)
 - Apple TN3156, rich previews in Messages (the og:video autoplay rules): https://developer.apple.com/documentation/technotes/tn3156-create-rich-previews-for-messages
 - Discord link previews (documents og:type video.* and twitter:card player; a direct MP4 in og:video embedded without them in our test): https://docs.discord.com/developers/link-previews/overview
-- X has no current public cards documentation; its old Card Validator was retired.
+- X layout guidance above comes from the project’s October observations. Treat it as approximate.
 
 ## Guides for people
 
