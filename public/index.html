@@ -658,7 +658,7 @@ function drawHero(trigger) {
   const vb = $("hero-v-box"); vb.replaceChildren();
   if (c.video) {
     // The built-in demo zooms past its title. Start on the full poster
-    // in the single-column layout. Submitted links still test autoplay.
+    // on narrow or short screens. Submitted links still test autoplay.
     const showPlay = () => {
       if (!vb.querySelector(".playbtn")) {
         const b = el("button", { type: "button", className: "playbtn", ariaLabel: "Play video" });
@@ -666,7 +666,7 @@ function drawHero(trigger) {
         vb.append(b);
       }
     };
-    const manual = trigger === "default" && matchMedia("(max-width: 800px)").matches;
+    const manual = trigger === "default" && matchMedia("(max-width: 800px), (max-height: 620px)").matches;
     const vid = previewVideo(c.video, c.image, () => {
       if (!$("hero-blocked")) $("hero-v-res").append(el("span", { id: "hero-blocked", className: "note", textContent: " · this browser refused autoplay; tap play" }));
       showPlay();
