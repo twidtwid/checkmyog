@@ -233,8 +233,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn(f'<link rel="canonical" href="https://{host}/">', body)
         self.assertIn("Check My OG", self.get("/")[2])  # the main host is still the checker
         for name, magic in (("/long-og.png", b"\x89PNG"), ("/long-og.mp4", b"ftyp")):
-            with urllib.request.urlopen(self.base + name, timeout=10) as rr:
-                self.assertIn(magic, rr.read(32))
+            code, _, data = self.raw(name)
+            self.assertEqual(code, 200)
+            self.assertIn(magic, data[:32])
 
     def test_app_redirects_http_to_https_except_the_long_domain(self):
         import http.client
