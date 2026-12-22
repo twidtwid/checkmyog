@@ -77,6 +77,10 @@ class Refused(Exception):
     pass
 
 
+class Unusable(Refused):
+    """A URL that leads nowhere (bad syntax, no such host), as opposed to one the guard blocks."""
+
+
 class Busy(Exception):
     """Every check slot stayed taken for 30 s."""
 
@@ -85,9 +89,9 @@ def _safe_ip(host: str, port: int) -> str:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise Refused(f"cannot resolve {host}")
+        raise Unusable(f"cannot resolve {host}")
     if not infos:
-        raise Refused(f"cannot resolve {host}")
+        raise Unusable(f"cannot resolve {host}")
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if not ip.is_global or ip.is_multicast:
@@ -107,9 +111,9 @@ def _target(url: str):
         u = urlsplit(url)
         port = u.port
     except ValueError as exc:
-        raise Refused("invalid URL or port") from exc
+        raise Unusable("invalid URL or port") from exc
     if u.scheme not in ("http", "https") or not u.hostname:
-        raise Refused("only http(s) URLs")
+        raise Unusable("only http(s) URLs")
     if u.username is not None:
         raise Refused("URLs with credentials are not supported")
     if port is None:
@@ -142,13 +146,13 @@ def fetch(url: str, ua: str, method: str = "GET", rng: str | None = None,
                 try:
                     url = urljoin(url, hdrs["location"])
                 except ValueError as exc:
-                    raise Refused("invalid redirect URL") from exc
+                    raise Unusable("invalid redirect URL") from exc
                 continue
             body = b"" if method == "HEAD" else r.read(cap + 1)
             return url, r.status, hdrs, body[:cap], len(body) > cap
         finally:
             conn.close()
-    raise Refused("too many redirects")
+    raise Unusable("too many redirects")
 
 
 class Meta(HTMLParser):
@@ -162,9 +166,10 @@ class Meta(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "meta":
-            key = a.get("property") or a.get("name")
-            if key and a.get("content") is not None:
-                self.tags.append((key.strip().lower(), a["content"].strip()))
+            # One tag may carry both, as in <meta name="twitter:title" property="og:title">.
+            keys = [(a.get(k) or "").strip().lower() for k in ("property", "name")]
+            if a.get("content") is not None:
+                self.tags += [(k, a["content"].strip()) for k in dict.fromkeys(keys) if k]
         elif tag == "link":
             rel = (a.get("rel") or "").lower().split()
             if a.get("href") and ("icon" in rel or "apple-touch-icon" in rel):
@@ -187,6 +192,31 @@ def first(tags, *keys):
             if tk == k and v:
                 return v
     return None
+
+
+def media_groups(tags, root: str) -> list[dict]:
+    """og:image or og:video as ogp.me's arrays: each root tag starts an item and
+    the structured properties after it belong to that item. og:video:url is the
+    root under another name, so it only starts an item when the current one
+    already has a URL of that kind. Properties written before any root go to the first item."""
+    items: list[dict] = []
+    for key, value in tags:
+        if not value or not (key == root or key.startswith(root + ":")):
+            continue
+        prop = key[len(root) + 1:] or "root"
+        if prop not in ("root", "url", "secure_url", "type", "width", "height", "alt"):
+            continue
+        cur = items[-1] if items else None
+        started = cur and any(k in cur for k in ("root", "url", "secure_url"))
+        if cur is None or (started and (prop == "root" or (prop in ("url", "secure_url") and prop in cur))):
+            cur = {}
+            items.append(cur)
+        cur.setdefault(prop, value)
+    seen: dict[str, dict] = {}      # a page that prints the same tags twice still has one image or video
+    for i in items:
+        if url := i.get("root") or i.get("url") or i.get("secure_url"):
+            seen.setdefault(url, i)
+    return list(seen.values())
 
 
 def mp4_boxes(data: bytes) -> list[str]:
@@ -259,14 +289,17 @@ def probe(data: bytes) -> dict:
 GROUPS = [
     ("Page answers 200", "page", "page_ok"), ("Facebook crawler", "page", "fb"),
     ("og:image present", "tags", "image"), ("twitter:card", "tags", "twcard"),
-    ("og:video present", "tags", "video"), ("og:video (optional)", "tags", ""),
+    ("og:video present", "tags", "video"), ("twitter:player:stream present", "tags", "video"),
     ("Video URL is absolute", "tags", "https"),
     ("og:video:type", "tags", "vtype"), ("og:video:width", "tags", "vdims"),
+    ("og:video", "tags", ""), ("More than one", "tags", ""), ("twitter:player", "tags", ""),
+    ("og:image URL", "tags", ""),
     ("Video answers 200", "video", "v200"), ("Served as video/mp4", "video", "vctype"),
     ("Range requests", "video", "range"), ("Faststart", "video", "faststart"),
-    ("H.264", "video", "h264"), ("yuv420p", "video", "yuv"), ("Real size", "video", "vsize"),
+    ("H.264", "video", "h264"), ("WebM codec", "video", "codec"), ("yuv420p", "video", "yuv"), ("Real size", "video", "vsize"),
     ("Duration", "video", "dur"), ("iMessage size", "platform", "imsize"), ("iMessage page", "platform", "impage"),
-    ("Discord size", "platform", "dcsize"),
+    ("Discord size", "platform", "dcsize"), ("Discord video format", "platform", "dcfmt"),
+    ("WhatsApp", "platform", ""), ("Bluesky", "platform", ""),
     ("Fallback: poster answers", "poster", "poster_http"), ("Fallback", "poster", ""),
 ]
 
@@ -285,7 +318,30 @@ def note(label, detail=""):
 
 
 IMAGE_TAGS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
-VIDEO_TAGS = ("og:video:secure_url", "og:video", "og:video:url")
+VIDEO_TAGS = ("og:video:secure_url", "og:video", "og:video:url", "twitter:player:stream")
+DISCORD_VIDEO = ("video/mp4", "video/webm", "video/quicktime")
+# What a video URL can lead to that is no video file, by content type.
+NOT_A_FILE = {
+    "text/html": "a player page, not a video file",
+    "application/xhtml+xml": "a player page, not a video file",
+    "application/x-shockwave-flash": "Flash, which browsers no longer run",
+    "application/vnd.apple.mpegurl": "an HLS stream: Messages needs a tap to play it",
+    "application/x-mpegurl": "an HLS stream: Messages needs a tap to play it",
+}
+
+
+def media_type(value) -> str:
+    return (value or "").split(";")[0].strip().lower()
+
+
+def try_fetch(url: str, ua: str, **kwargs):
+    """fetch() for the files a page names. A dead host or a broken URL there is a finding
+    about that page, so it comes back as status 0 instead of ending the check. An address
+    the SSRF guard blocks still ends it."""
+    try:
+        return (*fetch(url, ua, **kwargs), "")
+    except (Unusable, OSError, http.client.HTTPException) as e:
+        return url, 0, {}, b"", False, f"could not fetch: {e or type(e).__name__}"
 
 
 def inspect(url: str) -> dict:
@@ -296,16 +352,37 @@ def inspect(url: str) -> dict:
     tags = p.tags
 
     def absu(value):
-        return urljoin(final, value) if value else None
+        try:
+            return urljoin(final, value) if value else None
+        except ValueError:          # malformed: keep it, so the report shows it and fetch refuses it
+            return value
+
+    images, videos = media_groups(tags, "og:image"), media_groups(tags, "og:video")
+    # ogp.me: when a tag repeats, the first one wins.
+    img, vid = (images or [{}])[0], (videos or [{}])[0]
+    image_raw = img.get("root") or img.get("url") or img.get("secure_url") or first(tags, "twitter:image", "twitter:image:src")
+    video_raw, video_source = vid.get("secure_url") or vid.get("root") or vid.get("url"), "og:video"
+    if not video_raw:
+        # Messages and Discord both document this tag as another way to name the file.
+        video_raw = first(tags, "twitter:player:stream")
+        video_source = "twitter:player:stream" if video_raw else None
+        vid = {"type": first(tags, "twitter:player:stream:content_type"),
+               "width": first(tags, "twitter:player:width"), "height": first(tags, "twitter:player:height")} if video_raw else {}
 
     card = {
         "title": first(tags, "og:title", "twitter:title") or p.title.strip(),
         "description": first(tags, "og:description", "twitter:description", "description"),
-        "image": absu(first(tags, *IMAGE_TAGS)),
-        "video": absu(first(tags, *VIDEO_TAGS)),
-        "video_type": first(tags, "og:video:type"),
-        "video_w": first(tags, "og:video:width"),
-        "video_h": first(tags, "og:video:height"),
+        "image": absu(image_raw),
+        "image_alt": img.get("alt") or first(tags, "twitter:image:alt"),
+        "image_count": len(images),
+        "video": absu(video_raw),
+        "video_source": video_source,
+        "video_count": len(videos),
+        "video_type": vid.get("type"),
+        "video_w": vid.get("width"),
+        "video_h": vid.get("height"),
+        "video_alt": vid.get("alt"),
+        "twitter_player": absu(first(tags, "twitter:player")),
         "twitter_card": first(tags, "twitter:card"),
         "site": first(tags, "og:site_name"),
         "og_type": first(tags, "og:type"),
@@ -319,43 +396,82 @@ def inspect(url: str) -> dict:
               check(not page_trunc and len(body) <= 1024 * 1024, "iMessage page size guideline (HTML ≤ 1 MB)",
                     f"{len(body) / 1024:,.0f} KB" + (" or more" if page_trunc else ""))]
     # Does Facebook's crawler get the same page? Judged on the tag that matters most for this page.
-    _, fb_status, _, fb_body, _ = fetch(url, UA["facebook"])
+    _, fb_status, _, fb_body, _, fb_err = try_fetch(url, UA["facebook"])
     if card["video"] or card["image"]:
         fbp = Meta()
         fbp.feed(fb_body.decode("utf-8", "replace"))
         kind, keys = ("video", VIDEO_TAGS) if card["video"] else ("image", IMAGE_TAGS)
         checks.append(check(fb_status == 200 and bool(first(fbp.tags, *keys)),
-                            f"Facebook crawler sees og:{kind} too", f"HTTP {fb_status}"))
+                            f"Facebook crawler sees og:{kind} too", fb_err or f"HTTP {fb_status}"))
     else:
-        checks.append(check(fb_status == 200, "Facebook crawler gets the page too", f"HTTP {fb_status}"))
+        checks.append(check(fb_status == 200, "Facebook crawler gets the page too", fb_err or f"HTTP {fb_status}"))
     checks.append(check(bool(card["image"]), "og:image present (the poster)", card["image"] or "missing"))
+    if image_raw:
+        absolute = re.match(r"https?://", image_raw, re.IGNORECASE)
+        checks.append(check(absolute, "og:image URL is absolute", absolute.group().lower() if absolute else image_raw))
+    if len(images) > 1:
+        checks.append(note("More than one og:image", f"{len(images)} given; the first is checked here. "
+                                                     "Discord can show up to 4 as a gallery"))
     checks.append(check(card["twitter_card"] in ("summary_large_image", "player"), "twitter:card is summary_large_image",
                         card["twitter_card"] or "missing"))
     if card["video"]:
-        checks.append(check(True, "og:video present", card["video"]))
+        checks.append(check(True, f"{video_source} present", card["video"]))
     else:
         # Not a failure: most pages have no video, and only iMessage and Discord ever play one.
         checks.append(note("og:video (optional)", "none, like most pages. Only iMessage and Discord ever play one; "
                                                   "every other app shows og:image anyway"))
-    video = {}
+    # X's Player Card is an iframe page (twitter:player), separate from any video file. Its docs
+    # require these tags once twitter:card is player; without that value X ignores them.
+    if card["twitter_card"] == "player":
+        player = first(tags, "twitter:player")
+        checks.append(check((player or "").lower().startswith("https://"), "twitter:player is an https player page",
+                            player or "missing; X requires it with twitter:card=player"))
+        pw, ph = first(tags, "twitter:player:width"), first(tags, "twitter:player:height")
+        checks.append(check((pw or "").isdigit() and (ph or "").isdigit(), "twitter:player:width/height given in pixels",
+                            f"{pw}×{ph}" if pw or ph else "missing"))
+    elif card["twitter_player"]:
+        checks.append(note("twitter:player (unused)", f"{card['twitter_player']}; X reads it only with twitter:card=player"))
+    video, size, over, isfile, trunc = {}, 0, "", False, False
     if card["video"]:
-        checks.append(check(card["video"].startswith("https://"), "Video URL is absolute https", card["video"]))
-        checks.append(check(card["video_type"] == "video/mp4", "og:video:type is video/mp4",
-                            card["video_type"] or "missing"))
-        checks.append(check(bool(card["video_w"] and card["video_h"]), "og:video:width/height given",
-                            f"{card['video_w']}×{card['video_h']}"))
-        _, vs, vh, vbody, trunc = fetch(card["video"], UA["x"], cap=VIDEO_CAP)
+        declared = media_type(card["video_type"])
+        type_tag, dims_tag = (("og:video:type", "og:video:width/height") if video_source == "og:video"
+                              else ("twitter:player:stream:content_type", "twitter:player:width/height"))
+        if len(videos) > 1:
+            later = [absu(g.get("secure_url") or g.get("root") or g.get("url")) for g in videos[1:]]
+            checks.append(note("More than one og:video", f"{len(videos)} given; the first wins and is checked here. "
+                                                         f"Also: {', '.join(later[:3])}"))
+        checks.append(check(video_raw.lower().startswith("https://"), "Video URL is absolute https", video_raw))
+        checks.append(check(declared == "video/mp4", "og:video:type is video/mp4" if video_source == "og:video"
+                            else f"{type_tag} is video/mp4",
+                            (f"{card['video_type']}: {NOT_A_FILE[declared]}" if declared in NOT_A_FILE else card["video_type"])
+                            or "missing"))
+        checks.append(check(bool(card["video_w"] and card["video_h"]), f"{dims_tag} given",
+                            f"{card['video_w']}×{card['video_h']}" if card["video_w"] or card["video_h"] else "missing"))
+        if video_source == "og:video":
+            checks.append(check(True, "og:video:alt given", card["video_alt"]) if card["video_alt"]
+                          else note("og:video:alt (optional)", "missing; it describes the video in words"))
+        _, vs, vh, vbody, trunc, verr = try_fetch(card["video"], UA["x"], cap=VIDEO_CAP)
         ctype = vh.get("content-type", "")
-        checks.append(check(vs == 200, "Video answers 200 to Twitterbot", f"HTTP {vs}"))
-        checks.append(check(ctype.startswith("video/mp4"), "Served as video/mp4", ctype or "no content-type"))
-        _, rs, rh, _, _ = fetch(card["video"], UA["x"], rng="bytes=0-1023", cap=2048)
-        checks.append(check(rs == 206, "Range requests work (206)", f"HTTP {rs}, {rh.get('content-range', '')}"))
+        served = media_type(ctype)
+        isfile = vs == 200 and served not in NOT_A_FILE
+        checks.append(check(vs == 200, "Video answers 200 to Twitterbot", verr or f"HTTP {vs}"))
+        if vs == 200:
+            checks.append(check(served == "video/mp4", "Served as video/mp4",
+                                f"{ctype}: {NOT_A_FILE[served]}" if served in NOT_A_FILE else ctype or "no content-type"))
+            fmt_ok = served in DISCORD_VIDEO and (not declared or declared in DISCORD_VIDEO)
+            checks.append(check(fmt_ok, "Discord video format (MP4, WebM or MOV)",
+                                f"served as {served or 'nothing'}, tag says {declared or 'nothing'}"))
+    if isfile:      # a player page or a dead link has no codec, size or range support to report
+        _, rs, rh, _, _, rerr = try_fetch(card["video"], UA["x"], rng="bytes=0-1023", cap=2048)
+        checks.append(check(rs == 206, "Range requests work (206)", rerr or f"HTTP {rs}, {rh.get('content-range', '')}"))
         size = len(vbody)
         over = f" (over the {VIDEO_CAP // 1024 // 1024} MB read cap)" if trunc else ""
         checks.append(check(not trunc, "Discord size limit (video ≤ 50 MB)", f"{size / 1024:,.0f} KB{over}"))
-        boxes = mp4_boxes(vbody[:1024 * 1024] if not trunc else vbody)
-        fast = "moov" in boxes and "mdat" in boxes and boxes.index("moov") < boxes.index("mdat")
-        checks.append(check(fast, "Faststart (moov before mdat)", " → ".join(boxes[:6])))
+        webm = served == "video/webm"
+        if not webm:
+            boxes = mp4_boxes(vbody[:1024 * 1024] if not trunc else vbody)
+            fast = "moov" in boxes and "mdat" in boxes and boxes.index("moov") < boxes.index("mdat")
+            checks.append(check(fast, "Faststart (moov before mdat)", " → ".join(boxes[:6])))
         if not trunc:
             pr = probe(vbody)
             v = next((s for s in pr.get("streams", []) if s.get("codec_type") == "video"), {})
@@ -364,20 +480,24 @@ def inspect(url: str) -> dict:
             video = {"codec": v.get("codec_name"), "profile": v.get("profile"), "pix_fmt": v.get("pix_fmt"),
                      "width": v.get("width"), "height": v.get("height"), "fps": v.get("r_frame_rate"),
                      "duration": round(dur, 2), "audio": bool(a), "bytes": size}
-            checks.append(check(v.get("codec_name") == "h264", "H.264 video",
-                                f"{v.get('codec_name')} {v.get('profile') or ''}".strip()))
+            codec = f"{v.get('codec_name')} {v.get('profile') or ''}".strip()
+            if webm:
+                checks.append(check(v.get("codec_name") in ("vp8", "vp9", "av1"), "WebM codec is VP8, VP9 or AV1", codec))
+            else:
+                checks.append(check(v.get("codec_name") == "h264", "H.264 video", codec))
             checks.append(check(v.get("pix_fmt") == "yuv420p", "yuv420p (plays everywhere)", v.get("pix_fmt") or "?"))
-            match = str(v.get("width")) == str(card["video_w"]) and str(v.get("height")) == str(card["video_h"])
-            checks.append(check(match, "Real size matches the tags",
-                                f"file {v.get('width')}×{v.get('height')}, tags {card['video_w']}×{card['video_h']}"))
+            if card["video_w"] and card["video_h"]:
+                match = str(v.get("width")) == card["video_w"] and str(v.get("height")) == card["video_h"]
+                checks.append(check(match, "Real size matches the tags",
+                                    f"file {v.get('width')}×{v.get('height')}, tags {card['video_w']}×{card['video_h']}"))
             checks.append(check(0 < dur <= 140, "Duration under 2:20", f"{dur:.1f} s"))
     poster = {}
     if card["image"]:
-        _, ist, ih, ibody, _ = fetch(card["image"], UA["x"], cap=6 * 1024 * 1024)
+        _, ist, ih, ibody, _, ierr = try_fetch(card["image"], UA["x"], cap=6 * 1024 * 1024)
         ctype = ih.get("content-type", "")
         checks.append(check(ist == 200 and ctype.startswith("image/"),
                             "Fallback: poster answers 200 as an image",
-                            f"HTTP {ist}, {ctype}, {len(ibody) / 1024:,.0f} KB"))
+                            ierr or f"HTTP {ist}, {ctype}, {len(ibody) / 1024:,.0f} KB"))
         dims = image_size(ibody)
         if dims:
             fmt, iw, ih_ = dims
@@ -387,7 +507,7 @@ def inspect(url: str) -> dict:
             checks.append(check(iw >= 600 and abs(iw / ih_ - 1.91) < 0.05,
                                 "Fallback: poster is a large card (≥ 600 px wide, 1.91:1)",
                                 f"{iw}×{ih_} ({iw / ih_:.2f}:1)" + ("" if iw >= 900 else "; Apple suggests 900 or more for Messages")))
-            tw, th = first(tags, "og:image:width"), first(tags, "og:image:height")
+            tw, th = img.get("width"), img.get("height")
             if tw and th:
                 checks.append(check(str(iw) == tw and str(ih_) == th,
                                     "Fallback: poster size matches og:image:width/height",
@@ -398,16 +518,21 @@ def inspect(url: str) -> dict:
                                     f"poster {iw / ih_:.2f}:1, video {video['width'] / video['height']:.2f}:1"))
             checks.append(check(len(ibody) <= 5 * 1024 * 1024, "Fallback: poster ≤ 5 MB",
                                 f"{len(ibody) / 1024:,.0f} KB"))
+            checks.append(check(len(ibody) < 600 * 1024 and iw >= 300 and iw / ih_ <= 4,
+                                "WhatsApp thumbnail guideline (under 600 KB, ≥ 300 px wide, up to 4:1)",
+                                f"{len(ibody) / 1024:,.0f} KB, {iw}×{ih_}"))
+            checks.append(check(len(ibody) <= 1_000_000, "Bluesky thumbnail limit (≤ 1,000,000 bytes)",
+                                f"{len(ibody):,} bytes; a posting app may shrink a larger image first"))
         else:
             checks.append(check(False, "Fallback: poster size readable", "unknown image format"))
-        alt = first(tags, "og:image:alt", "twitter:image:alt")
+        alt = card["image_alt"]
         checks.append(check(bool(alt), "Fallback: poster has alt text", alt or "missing"))
-    if card["video"]:
+    if isfile:
         # Apple's 10 MB covers the icon, image and video together; the icon is small, so video + poster.
-        img = poster.get("bytes", 0)
-        checks.append(check(not trunc and size + img <= 10 * 1024 * 1024,
+        still = poster.get("bytes", 0)
+        checks.append(check(not trunc and size + still <= 10 * 1024 * 1024,
                             "iMessage size guideline (video + poster ≤ 10 MB)",
-                            f"video {size / 1024:,.0f} KB{over} + poster {img / 1024:,.0f} KB; "
+                            f"video {size / 1024:,.0f} KB{over} + poster {still / 1024:,.0f} KB; "
                             "Apple's 10 MB covers icon, image and video together"))
     order = ["page", "tags", "video", "platform", "poster", "other"]
     checks.sort(key=lambda x: order.index(x["group"]))      # stable: keeps order within a group
@@ -542,12 +667,15 @@ def support_html() -> dict:
 def verdicts(r: dict) -> dict:
     """Shared API and browser predictions for the checked media."""
     c, ok = r["card"], {x["key"]: x["ok"] for x in r["checks"] if x["key"]}
-    video_ok = bool(c["video"]) and all(
-        x["ok"] for x in r["checks"] if x["group"] == "video" or x["key"] in ("video", "https", "vtype"))
+    # Advice that no app documents as a condition for playing (size tags, length) doesn't block a
+    # verdict: Discord measures the file itself, and neither app publishes a maximum length.
+    video_ok = (c["video"] or "").lower().startswith("https://") and all(
+        x["ok"] for x in r["checks"] if x["group"] == "video" and x["key"] not in ("vsize", "dur", "vctype"))
+    mp4 = ok.get("vctype", True) and media_type(c.get("video_type")) in ("", "video/mp4")
     poster = "poster" if c["image"] else "none"
     rule = {
-        "iMessage": ok.get("imsize") and ok.get("impage", True),
-        "Discord": bool(c["image"]) and ok.get("poster_http", True) and ok.get("dcsize", True),
+        "iMessage": mp4 and ok.get("imsize") and ok.get("impage", True),
+        "Discord": ok.get("dcfmt", True) and bool(c["image"]) and ok.get("poster_http", True) and ok.get("dcsize", True),
     }
     sup = load_support()
     platforms = []
@@ -596,7 +724,7 @@ def to_markdown(r: dict) -> str:
                + (f", {notes} note{'s' if notes > 1 else ''}" if notes else ""))
     out += ["", "## Files", ""]
     if c.get("video"):
-        out.append(f"- og:video: {c['video']}")
+        out.append(f"- {c.get('video_source') or 'og:video'}: {c['video']}")
         if v.get("codec"):
             out.append(f"  - {v['codec']} {v.get('profile') or ''}, {v['pix_fmt']}, {v['width']}x{v['height']}, "
                        f"{v['fps']} fps, {v['duration']} s, {'audio' if v['audio'] else 'no audio'}, {v['bytes']} bytes")
