@@ -26,20 +26,23 @@ URL-encode the `url` parameter if it has its own query string. `/api/check` is a
 - `platforms[]`: `{platform, result: "plays"|"poster"|"none", note, source, refresh, refresh_source}` per app. `refresh` says how to clear that app's cached preview, where the app documents one; otherwise it is null.
 - `refresh_tip`: the general fix when an app keeps showing an old preview after the tags changed.
 - `checks[]`: `{ok, info, group, key, label, detail}`; groups are `page`, `tags`, `video`, `platform`, `poster`. `platform` rows are facts (YES/NO), not errors; `info` rows are notes (NOTE in the Markdown report).
-- `card`: resolved title, description, image, video, og:type, twitter:card, domain.
+- `card`: resolved title, description, image, video, og:type, twitter:card, domain. When a tag repeats, the first og:image and og:video win, each with its own type, size and alt (ogp.me arrays); `image_count` and `video_count` say how many there are. `video_source` is `og:video`, or `twitter:player:stream` on a page without og:video. `twitter_player` is the X Player Card page.
 - `video`: ffprobe facts (codec, profile, pix_fmt, width, height, fps, duration, audio, bytes).
 - `poster`: format, width, height, bytes of og:image.
 - `tags`: every og:* and twitter:* tag as `[name, content]`.
 
 Errors are JSON `{"error": "..."}` with status 400 (bad or refused URL: private addresses, ports other than 80/443, non-http schemes), 429 (rate limit), 502 (the target failed to answer) or 503 (busy; retry in a few seconds).
 
-## What the results mean (reviewed 20 Dec 2026)
+## What the results mean (reviewed 21 Dec 2026)
 
 - Messages can autoplay downloadable videos. The 24 Oct 2026 device test showed muted looping and a play button with autoplay off or Reduce Motion on. The checker applies Apple’s 1 MB page and 10 MB combined resource guidelines to playback. It estimates the latter from the video and poster, excluding icons.
-- Discord documents an og:image poster and a direct HTTPS MP4, WebM or MOV. It allows 50 MB and 10 seconds including media measurement. The checker tests MP4 compatibility and poster delivery. It does not time Discord’s fetch. Discord documents og:type video or video.* and twitter:card player as alternatives. A website card also played after a tap in the 24 Oct 2026 Mac and iOS tests.
+- Discord documents an og:image poster and a direct HTTPS MP4, WebM or MOV. It allows 50 MB and 10 seconds including media measurement. The checker tests MP4 or WebM compatibility and poster delivery. A WebM or MOV can play in Discord only: the iMessage verdict needs an MP4. It does not time Discord’s fetch. Discord documents og:type video or video.* and twitter:card player as alternatives. A website card also played after a tap in the 24 Oct 2026 Mac and iOS tests.
 - The checker predicts posters for ordinary link cards on X, Facebook, Telegram, WhatsApp, Slack, LinkedIn, Bluesky, Mastodon, Signal and Matrix. See support.json for sources and dates. Threads remains untested for og:video.
 - Aim for a 1200 × 630 og:image. The general check starts at 600 px wide near 1.91:1. Apple recommends at least 900 px. LinkedIn lists a 1200 × 627 minimum and a 5 MB maximum.
 - A missing og:video is a note and does not affect the score.
+- og:video pointing at a player page (text/html), Flash or an HLS stream fails "Served as video/mp4"; the file checks are skipped, since there is no file to probe.
+- With twitter:card=player the checker also wants twitter:player (https) and twitter:player:width/height, which X's Player Card docs list as required. Those docs are archived, not live, and the project has not tested whether X still plays such cards.
+- Size tags that don't match the file and a length over 2:20 fail their checks but don't change the playback verdict: no app documents either as a condition for playing.
 
 ## Advice an agent should give
 

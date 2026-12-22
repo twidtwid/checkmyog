@@ -19,7 +19,9 @@
 <meta property="og:video:type" content="video/mp4">
 <meta property="og:video:width" content="1200">
 <meta property="og:video:height" content="630">
+<meta property="og:video:alt" content="The Check My OG poster, zooming into the link preview drawn inside it">
 <meta property="og:image" content="{{PUBLIC_URL}}/og.png?v=ca11a0873c">
+<meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Check My OG: link preview checker for og:image and og:video">
@@ -359,7 +361,7 @@ posthog.init(PH_KEY, { api_host: PH_HOST, persistence: "memory", person_profiles
   <div id="err" class="err" role="alert" hidden></div>
   <section class="hero" id="hero" hidden>
     <figure class="pane">
-      <figcaption><b>og:video</b><span id="hero-v-res"></span></figcaption>
+      <figcaption><b id="hero-v-tag">og:video</b><span id="hero-v-res"></span></figcaption>
       <div class="stage" id="hero-v-box"></div>
       <div class="facts" id="hero-vf"></div>
     </figure>
@@ -541,6 +543,8 @@ function drawPreviews() {
   media($("x-media"), c, false);
   media($("f-media"), c, false);
   $("i-card").classList.toggle("noimg", noimg && !iVideo);
+  // Discord's docs: a video layout (og:type video or video.*, or twitter:card player) drops the description.
+  $("d-d").hidden = dVideo && (/^video(\.|$)/.test(c.og_type || "") || c.twitter_card === "player");
   $("d-card").classList.toggle("noimg", noimg); $("d-card").hidden = !og; $("d-bare").hidden = og;
   // X: the large card needs twitter:card=summary_large_image (or player); with og:image but no
   // twitter:card, or twitter:card=summary, X shows the small card with a square thumbnail.
@@ -656,6 +660,7 @@ function drawHero(trigger) {
   const v = current.video || {}, p = current.poster || {}, c = current.card;
   const kb = (b) => b ? `${Math.round(b / 1024).toLocaleString()} KB` : "";
   const vb = $("hero-v-box"); vb.replaceChildren();
+  $("hero-v-tag").textContent = c.video_source || "og:video";
   if (c.video) {
     // The built-in demo zooms past its title. Start on the full poster
     // on narrow or short screens. Submitted links still test autoplay.
@@ -760,7 +765,7 @@ async function run(url, trigger) {
       checks_passed: d.summary.checks_passed, checks_failed: d.summary.checks_failed.length, failed_checks: d.summary.checks_failed,
       video_plays_in: d.summary.video_plays_in, has_video: !!d.card.video, has_image: !!d.card.image });
     current = d; browser = {};
-    d.card.alt = (d.tags.find(([k]) => k === "og:image:alt") || [])[1] || "";
+    d.card.alt = d.card.image_alt || "";
     $("checks-block").hidden = false; $("pv-block").hidden = false;
     drawHero(trigger); drawVerdict(); drawChecks(); drawPlatforms();
     const c = d.card;

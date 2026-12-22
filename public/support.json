@@ -1,5 +1,5 @@
 {
- "as_of": "20 Dec 2026",
+ "as_of": "21 Dec 2026",
  "note": "From docs, developer reports and device tests.",
  "platforms": [
   {
@@ -35,7 +35,7 @@
   {
    "platform": "WhatsApp",
    "status": "poster",
-   "note": "Uses og:image as the thumbnail; og:video not mentioned.",
+   "note": "Uses og:image as the thumbnail; og:video not mentioned. The docs ask for an absolute image URL, under 600 KB, at least 300 px wide and no wider than 4:1, with the tags in the first 300 KB of HTML.",
    "source": "https://developers.facebook.com/documentation/business-messaging/whatsapp/link-previews",
    "source_date": "n.d."
   },
